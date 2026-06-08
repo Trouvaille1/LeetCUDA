@@ -17,23 +17,35 @@
 #define BLOCK_SIZE 256
 #define theta 10000.0f
 
+// dim3 block(256) grid((seq_len * H / 2) / 256)
+// RoPE是element-wise算法，较为简单，每个线程直接处理一个复数即可
+//  dim3 grid((seq_len * N + BLOCK_SIZE - 1) / BLOCK_SIZE);
+// dim3 block(BLOCK_SIZE);
 __global__ void rope_f32_kernel(float *x, float *out, int seq_len, int N) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  float x1 = x[idx * 2];
-  float x2 = x[idx * 2 + 1];
-  int token_pos = idx / N;
-  int token_idx = idx % N;
-  float exp_v = 1.0f / powf(theta, 2 * token_idx / (N * 2.0f));
-  float sin_v = sinf(token_pos * exp_v);
-  float cos_v = cosf(token_pos * exp_v);
-  float out1 = x1 * cos_v - x2 * sin_v;
-  float out2 = x1 * sin_v + x2 * cos_v;
-  out[idx * 2] = out1;
-  out[idx * 2 + 1] = out2;
+  // block目标：旋转BLOCK_SIZE个复数
+  // 一个线程处理一个复数（由于这个“复数”是由相邻的两个数打包而成的，所以相当于一个线程处理两个元素）
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;//这个线程处理的复数index起始位置
+  //将相邻的两个数打包为一个复数
+  float x1 = x[idx * 2];//看做实部
+  float x2 = x[idx * 2 + 1];//看做虚部
+
+  //x的一行有N个复数，下面计算每个复数的旋转角度
+  int token_pos = idx / N; // 第几行
+  int token_idx = idx % N; // 第几个复数
+  float exp_v = 1.0f / powf(theta, 2 * token_idx / (N * 2.0f));//角频率
+  float sin_v = sinf(token_pos * exp_v);//sin(θ),θ=ωt
+  float cos_v = cosf(token_pos * exp_v);//cos(θ),θ=ωt
+  float out1 = x1 * cos_v - x2 * sin_v;//cos(θ)x1 - sin(θ)x2
+  float out2 = x1 * sin_v + x2 * cos_v;//sin(θ)x1 + cos(θ)x2
+  out[idx * 2] = out1;//实部
+  out[idx * 2 + 1] = out2;//虚部
 }
 
 // another index method of rope.
+// dim3 grid(seq_len);
+// dim3 block(N);
 __global__ void rope_f32_v2_kernel(float *x, float *out, int seq_len, int N) {
+  // 一个block处理一行
   int token_pos = blockIdx.x;
   int tid = threadIdx.x;
   float x1 = x[token_pos * N * 2 + tid * 2];
@@ -86,7 +98,7 @@ void rope_f32(torch::Tensor x, torch::Tensor out) {
   dim3 grid((seq_len * N + BLOCK_SIZE - 1) / BLOCK_SIZE);
   dim3 block(BLOCK_SIZE);
   rope_f32_kernel<<<grid, block>>>(x.data_ptr<float>(), out.data_ptr<float>(),
-                                   seq_len, N);
+                                    seq_len, N);
 }
 
 void rope_f32_v2(torch::Tensor x, torch::Tensor out) {

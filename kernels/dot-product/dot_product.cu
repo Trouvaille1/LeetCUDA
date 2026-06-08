@@ -33,8 +33,9 @@ __device__ __forceinline__ float warp_reduce_sum_f32(float val) {
 // a: Nx1, b: Nx1, y=sum(elementwise_mul(a,b))
 template <const int NUM_THREADS = 256>
 __global__ void dot_prod_f32_f32_kernel(float *a, float *b, float *y, int N) {
+  // 本block任务：计算一个block分配的a和b子向量的点积，并累加到y中
   int tid = threadIdx.x;
-  int idx = blockIdx.x * NUM_THREADS + tid;
+  int idx = blockIdx.x * NUM_THREADS + tid;//线程处理起始位置
   constexpr int NUM_WARPS = (NUM_THREADS + WARP_SIZE - 1) / WARP_SIZE;
   __shared__ float reduce_smem[NUM_WARPS];
 
@@ -53,7 +54,8 @@ __global__ void dot_prod_f32_f32_kernel(float *a, float *b, float *y, int N) {
   if (warp == 0)
     prod = warp_reduce_sum_f32<NUM_WARPS>(prod);
   if (tid == 0)
-    atomicAdd(y, prod);
+    atomicAdd(y, prod);// 这里必须使用原子加法，保证正确性
+    // y[0] += prod; // 使用简单的+=会带来一致性问题
 }
 
 // Dot Product + Vec4

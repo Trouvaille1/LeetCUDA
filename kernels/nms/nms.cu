@@ -12,8 +12,10 @@
 #define INT4(value) (reinterpret_cast<int4 *>(&(value))[0])
 #define FLOAT4(value) (reinterpret_cast<float4 *>(&(value))[0])
 
+// Non-Maximum Suppression（非极大值抑制）
 __global__ void nms_kernel(const float *boxes, const float *scores, int *keep,
                            int num_boxes, float iou_threshold) {
+  // 每个线程处理一个box
   const int threadsPerBlock = blockDim.x;
   const int threadId = threadIdx.x;
   const int blockId = blockIdx.x;
@@ -28,8 +30,9 @@ __global__ void nms_kernel(const float *boxes, const float *scores, int *keep,
   float y2 = boxes[idx * 4 + 3];
   int suppressed = 0;
 
+  // 与前面所有框比较IoU
   for (int i = 0; i < idx; ++i) {
-    if (keep[i] == 0)
+    if (keep[i] == 0)// 跳过已被抑制的框
       continue;
 
     float x1_i = boxes[i * 4 + 0];
@@ -47,14 +50,14 @@ __global__ void nms_kernel(const float *boxes, const float *scores, int *keep,
 
     float area = (x2 - x1) * (y2 - y1);
     float area_i = (x2_i - x1_i) * (y2_i - y1_i);
-    float iou = inter_area / (area + area_i - inter_area);
+    float iou = inter_area / (area + area_i - inter_area); // 计算IoU（交并比）
 
     if (iou > iou_threshold) {
-      keep[idx] = 0;
+      keep[idx] = 0;// 抑制当前框
       return;
     }
   }
-  keep[idx] = 1;
+  keep[idx] = 1;  // 暂时没有被抑制，保留
   return;
 }
 

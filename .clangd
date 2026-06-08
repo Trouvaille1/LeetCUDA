@@ -1,0 +1,7 @@
+CompileFlags:
+  Add: [
+    "-x", "cuda",
+    "-D__CUDACC__",
+    "-I/usr/local/cuda-12.4/targets/x86_64-linux/include",
+    "-I/home/hanggu/USTC/cuda_learning/LeetCUDA",
+  ]

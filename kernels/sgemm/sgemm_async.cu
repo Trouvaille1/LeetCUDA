@@ -18,22 +18,23 @@
 #define LDST128BITS(value) (reinterpret_cast<float4*>(&(value))[0])
 #define CP_ASYNC_COMMIT_GROUP() asm volatile("cp.async.commit_group;\n" ::)
 #define CP_ASYNC_WAIT_ALL() asm volatile("cp.async.wait_all;\n" ::)
-#define CP_ASYNC_WAIT_GROUP(n) asm volatile("cp.async.wait_group %0;\n" ::"n"(n))
+// volatile：告诉编译器该条指令不稳定，所以不要优化，按顺序执行
+#define CP_ASYNC_WAIT_GROUP(n)                                                 \
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(n))
 // ca(cache all, L1 + L2): support 4, 8, 16 bytes, cg(cache global, L2): only
 // support 16 bytes.
-#define CP_ASYNC_CA(dst, src, bytes)                                                               \
-    asm volatile(                                                                                  \
-        "cp.async.ca.shared.global.L2::128B [%0], [%1], %2;\n" ::"r"(dst), "l"(src), "n"(bytes))
-#define CP_ASYNC_CG(dst, src, bytes)                                                               \
-    asm volatile(                                                                                  \
-        "cp.async.cg.shared.global.L2::128B [%0], [%1], %2;\n" ::"r"(dst), "l"(src), "n"(bytes))
+// Ampere+架构指令，global -> shared 直接传输，不需要通过reg中转
+#define CP_ASYNC_CA(dst, src, bytes)                                           \
+  asm volatile(                                                                \
+      "cp.async.ca.shared.global.L2::128B [%0], [%1], %2;\n" ::"r"(dst),       \
+      "l"(src), "n"(bytes))
+#define CP_ASYNC_CG(dst, src, bytes)                                           \
+  asm volatile(                                                                \
+      "cp.async.cg.shared.global.L2::128B [%0], [%1], %2;\n" ::"r"(dst),       \
+      "l"(src), "n"(bytes))
 
-template <const int BM = 64,
-    const int BN = 64,
-    const int BK = 16,
-    const int TM = 8,
-    const int TN = 4,
-    const int OFFSET = 0>
+template <const int BM = 64, const int BN = 64, const int BK = 16,
+          const int TM = 8, const int TN = 4, const int OFFSET = 0>
 __global__ void sgemm_t_8x4_sliced_k16_f32x4_bcf_dbuf_kernel(
     float* a, float* b, float* c, const int M, const int N, const int K) {
     // block(BN/TN, BM/TM) -> (x=16,y=8), 128 threads

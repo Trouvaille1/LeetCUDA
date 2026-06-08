@@ -19,11 +19,14 @@
 
 // FP32
 // Warp Reduce Sum
+// 在一个warp内（32个线程），以 kWarpSize 为一组，得到各个组的和
+// 例如，当kWarpSize=32时，一个warp中的所有32个线程都得到更新后的和
+// 当kWarpSize=16时，一个warp中的前16个线程和后16个线程分别得到更新后的和
 template <const int kWarpSize = WARP_SIZE>
 __device__ __forceinline__ float warp_reduce_sum_f32(float val) {
 #pragma unroll
   for (int mask = kWarpSize >> 1; mask >= 1; mask >>= 1) {
-    val += __shfl_xor_sync(0xffffffff, val, mask);
+      val += __shfl_xor_sync(0xffffffff, val, mask);  // NOTE: mask=0x0000ffff 并不能阻止后16个线程执行规约，只影响同步等待
   }
   return val;
 }
@@ -33,16 +36,17 @@ __device__ __forceinline__ float warp_reduce_sum_f32(float val) {
 // a: Nx1, y=sum(a)
 template <const int NUM_THREADS = 256>
 __global__ void block_all_reduce_sum_f32_f32_kernel(float *a, float *y, int N) {
+  // 本block任务：计算一个block分配的a子向量的和，并累加到y中
   int tid = threadIdx.x;
   int idx = blockIdx.x * NUM_THREADS + tid;
   constexpr int NUM_WARPS = (NUM_THREADS + WARP_SIZE - 1) / WARP_SIZE;
-  __shared__ float reduce_smem[NUM_WARPS];
+  __shared__ float reduce_smem[NUM_WARPS]; //按warp为粒度reduce
   // keep the data in register is enough for warp operaion.
   float sum = (idx < N) ? a[idx] : 0.0f;
   int warp = tid / WARP_SIZE;
   int lane = tid % WARP_SIZE;
   // perform warp sync reduce.
-  sum = warp_reduce_sum_f32<WARP_SIZE>(sum);
+  sum = warp_reduce_sum_f32<WARP_SIZE>(sum);//在warp内规约，每个线程都能得到更新后的和
   // warp leaders store the data to shared memory.
   if (lane == 0)
     reduce_smem[warp] = sum;
@@ -50,9 +54,9 @@ __global__ void block_all_reduce_sum_f32_f32_kernel(float *a, float *y, int N) {
   // the first warp compute the final sum.
   sum = (lane < NUM_WARPS) ? reduce_smem[lane] : 0.0f;
   if (warp == 0)
-    sum = warp_reduce_sum_f32<NUM_WARPS>(sum);
+    sum = warp_reduce_sum_f32<NUM_WARPS>(sum);  // 以NUM_WARPS为一组在warp内规约
   if (tid == 0)
-    atomicAdd(y, sum);
+    atomicAdd(y, sum);  // 所有Block的sum相加，得到最终结果
 }
 
 // Block All Reduce Sum + float4
@@ -62,7 +66,7 @@ template <const int NUM_THREADS = 256 / 4>
 __global__ void block_all_reduce_sum_f32x4_f32_kernel(float *a, float *y,
                                                       int N) {
   int tid = threadIdx.x;
-  int idx = (blockIdx.x * NUM_THREADS + tid) * 4;
+  int idx = (blockIdx.x * NUM_THREADS + tid) * 4;//每个thread处理4个float的起始位置
   constexpr int NUM_WARPS = (NUM_THREADS + WARP_SIZE - 1) / WARP_SIZE;
   __shared__ float reduce_smem[NUM_WARPS];
 
@@ -91,6 +95,7 @@ template <const int kWarpSize = WARP_SIZE>
 __device__ __forceinline__ half warp_reduce_sum_f16_f16(half val) {
 #pragma unroll
   for (int mask = kWarpSize >> 1; mask >= 1; mask >>= 1) {
+    // NOTE: 这两种写法生成的PTX指令相同，性能相同
     val = __hadd(val, __shfl_xor_sync(0xffffffff, val, mask));
     // val += __shfl_xor_sync(0xffffffff, val, mask);
   }

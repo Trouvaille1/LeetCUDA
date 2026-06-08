@@ -36,6 +36,7 @@ __global__ void sigmoid_f32_kernel(float *x, float *y, int N) {
 // Sigmoid x: N, y: N y=1/(1+exp(-x)) Vec4
 // grid(N/256), block(256/4)
 __global__ void sigmoid_f32x4_kernel(float *x, float *y, int N) {
+  //一个线程处理4个float
   int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   float4 reg_x = FLOAT4(x[idx]);
   float4 reg_y;

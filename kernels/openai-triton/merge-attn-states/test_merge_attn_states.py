@@ -9,38 +9,57 @@ from triton_merge_attn_states import merge_attn_states_triton
 
 # Naive PyTorch Implements section 2.2 of https://www.arxiv.org/pdf/2501.01005
 # can be used to combine partial attention results (in the split-KV case)
+# 朴素PyTorch实现，参考论文2501.01005的2.2节
+# 用于合并split-KV场景下的部分attention结果
 def merge_attn_states_torch(
     output: torch.Tensor,  # [NUM_TOKENS, NUM_HEADS, HEAD_SIZE]
+    # 输出张量，形状为[token数量, 注意力头数, 头维度]
     prefix_output: torch.Tensor,  # [NUM_TOKENS, NUM_HEADS, HEAD_SIZE]
+    # 前缀attention的输出结果
     prefix_lse: torch.Tensor,  # [NUM_HEADS, NUM_TOKENS]
+    # 前缀的Log-Sum-Exp值，用于计算合并权重
     suffix_output: torch.Tensor,  # [NUM_TOKENS, NUM_HEADS, HEAD_SIZE]
+    # 后缀attention的输出结果
     suffix_lse: torch.Tensor,  # [NUM_HEADS, NUM_TOKENS]
+    # 后缀的Log-Sum-Exp值，用于计算合并权重
     output_lse: Optional[torch.Tensor] = None,  # [NUM_HEADS, NUM_TOKENS]
+    # 可选的输出LSE，合并后的Log-Sum-Exp值
 ):
-    p_lse = prefix_lse
-    s_lse = suffix_lse
-    # inf -> -inf
+    p_lse = prefix_lse  # 将前缀LSE赋值给局部变量
+    s_lse = suffix_lse  # 将后缀LSE赋值给局部变量
+    # inf -> -inf 这里是为了避免inf值导致output为NAN, exp(inf)=nan, exp(-inf)=0
+    # 将正无穷转换为负无穷（表示该部分无有效token，贡献为0）
     p_lse[p_lse == torch.inf] = -torch.inf
     s_lse[s_lse == torch.inf] = -torch.inf
     # max_lse [NUM_HEADS, NUM_TOKENS]
+    # 取两个LSE的逐元素最大值，用于数值稳定化
     max_lse = torch.maximum(p_lse, s_lse)
-    p_lse = p_lse - max_lse
-    s_lse = s_lse - max_lse
-    p_lse_exp = torch.exp(p_lse)
-    s_lse_exp = torch.exp(s_lse)
-    out_se = p_lse_exp + s_lse_exp
+    # 减去最大值，safe softmax常规操作
+    p_lse = p_lse - max_lse  # 减去最大值，防止后续exp计算溢出
+    s_lse = s_lse - max_lse  # 减去最大值，防止后续exp计算溢出
+    p_lse_exp = torch.exp(p_lse)  # 计算exp(prefix_lse - max_lse)
+    s_lse_exp = torch.exp(s_lse)  # 计算exp(suffix_lse - max_lse)
+    out_se = p_lse_exp + s_lse_exp  # 计算两个exp值的和，作为归一化分母
     if output_lse is not None:
+        # 如果需要输出LSE，则计算合并后的LSE = log(sum_exp) + max_lse
         output_lse = torch.log(out_se) + max_lse
     p_scale = p_lse_exp / out_se  # [NUM_HEADS, NUM_TOKENS]
+    # 计算前缀的归一化权重
     s_scale = s_lse_exp / out_se  # [NUM_HEADS, NUM_TOKENS]
+    # 计算后缀的归一化权重
     p_scale = torch.transpose(p_scale, 0, 1).unsqueeze(
         2
     )  # [NUM_TOKENS, NUM_HEADS, 1]
+    # 转置并增加维度：[NUM_HEADS, NUM_TOKENS] -> [NUM_TOKENS, NUM_HEADS, 1]
+    # 增加最后一维是为了与HEAD_SIZE维度进行广播
     s_scale = torch.transpose(s_scale, 0, 1).unsqueeze(
         2
     )  # [NUM_TOKENS, NUM_HEADS, 1]
+    # 转置并增加维度：[NUM_HEADS, NUM_TOKENS] -> [NUM_TOKENS, NUM_HEADS, 1]
     output = prefix_output * p_scale + suffix_output * s_scale
-    return output, output_lse
+    # 加权合并：output = prefix_output * p_scale + suffix_output * s_scale
+    # 利用广播机制，scale的[1]维度会扩展到HEAD_SIZE
+    return output, output_lse  # 返回合并后的输出和可选的合并后LSE
 
 
 NUM_BATCH_TOKENS = [512, 613, 1536, 1724, 4096]

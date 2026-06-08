@@ -7,6 +7,8 @@ from torch.utils.cpp_extension import load
 
 torch.set_grad_enabled(False)
 
+# torch.utils.cpp_extension.load() 是 PyTorch 的 JIT（Just-In-Time）编译 函数，用于在运行时动态编译 CUDA/C++ 代码
+# 无需cmake和makefile
 # Load the CUDA kernel as a python module
 lib = load(
     name="sgemm_lib",
@@ -56,8 +58,8 @@ def run_benchmark(
         iters = 10
 
     if swizzle:
-        # make swizzle stride as N/4 and multiples of 256
-        swizzle_stride = int((int(N / 8) // 256) * 256)
+        # make swizzle stride as N/8 and multiples of 256
+        swizzle_stride = int((int(N / 8) // 256) * 256) # 相当于把x方向的N分为8组，然后256元素对齐（至少保证每组中有两个tile）
         swizzle_stride = swizzle_stride if swizzle_stride >= 256 else 1
         swizzle = swizzle if swizzle_stride >= 256 else False
     else:

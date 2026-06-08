@@ -18,6 +18,8 @@
 // FP32
 // SGEMM naive: compute one c[i,j]
 // element per threads, all row major
+// dim3 block(BN, BM);
+// dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
 __global__ void sgemm_naive_f32_kernel(float *a, float *b, float *c, int M,
                                        int N, int K) {
   int n = blockIdx.x * blockDim.x + threadIdx.x;
@@ -55,6 +57,7 @@ __global__ void sgemm_sliced_k_f32_kernel(float *a, float *b, float *c, int M,
   // and s_b 32x32x4x2=8KB, we use 32x32 threads within block to
   // load 32x32 elements from global memory to shared memory, namely,
   // each thread will load 1 element.
+  // smem中的坐标
   int load_smem_a_m = tid / 32; // 0~31, tid / 32, tid / BM, threadIdx.y
   int load_smem_a_k = tid % 32; // 0~31, tid % 32, tid % BK, threadIdx.x
   int load_smem_b_k = tid / 32; // 0~31, tid / 32, tid / BK, threadIdx.y
@@ -68,6 +71,7 @@ __global__ void sgemm_sliced_k_f32_kernel(float *a, float *b, float *c, int M,
     int load_gmem_a_k = bk * BK + load_smem_a_k;
     int load_gmem_a_addr = load_gmem_a_m * K + load_gmem_a_k;
     s_a[load_smem_a_m][load_smem_a_k] = a[load_gmem_a_addr];
+
     int load_gmem_b_k = bk * BK + load_smem_b_k;
     int load_gmem_b_addr = load_gmem_b_k * N + load_gmem_b_n;
     s_b[load_smem_b_k][load_smem_b_n] = b[load_gmem_b_addr];
@@ -136,7 +140,10 @@ __global__ void sgemm_t_8x8_sliced_k_f32x4_kernel(float *a, float *b, float *c,
     int load_gmem_b_k = bk * BK + load_smem_b_k; // global row of b
     int load_gmem_b_addr = load_gmem_b_k * N + load_gmem_b_n;
     FLOAT4(s_b[load_smem_b_k][load_smem_b_n]) = FLOAT4(b[load_gmem_b_addr]);
-    __syncthreads();
+    __syncthreads();//确保所有线程都完成了load操作
+    // NOTE: 问题：
+    // (1)取矩阵A需要取一个列向量，而矩阵 A在Shared Memory中是按行存储的；
+    // (2)将原本每个线程负责计算的TM * TN的矩阵C，划分为下个kernel中这样的两块TM/2 * TN的矩阵 C ，由于TM/2=4，一条LDS.128指令即可完成A的一块的load操作，两个load可同时进行。
 #pragma unroll
     for (int k = 0; k < BK; k++) {
 // 3. 每个线程负责计算BM*BN(12x128)中的TM*TN(8x8)个元素
@@ -147,11 +154,11 @@ __global__ void sgemm_t_8x8_sliced_k_f32x4_kernel(float *a, float *b, float *c,
           // k from 0~7，0 ~ BK, ty and tx range from 0 to 15, 16x8=128
           int comp_smem_a_m = ty * TM + m; // 128*8 128/TM(8)=16 M方向 16线程
           int comp_smem_b_n = tx * TN + n; // 8*128 128/TN(8)=16 N方向 16线程
-          r_c[m][n] += s_a[comp_smem_a_m][k] * s_b[k][comp_smem_b_n];
+          r_c[m][n] += s_a[comp_smem_a_m][k] * s_b[k][comp_smem_b_n];// 多个线程同时读取smem是安全的
         }
       }
     }
-    __syncthreads();
+    __syncthreads(); // 为了防止下一轮迭代的写入覆盖当前轮还未读完的数据.只要涉及到跨线程RAW和WAR都要加这个同步
   }
 
 #pragma unroll
@@ -166,6 +173,8 @@ __global__ void sgemm_t_8x8_sliced_k_f32x4_kernel(float *a, float *b, float *c,
   }
 }
 
+//  dim3 block(BN / TN, BM / TM);
+// dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
 template <const int BM = 128, const int BN = 128, const int BK = 8,
           const int TM = 8, const int TN = 8, const int OFFSET = 0>
 __global__ void
@@ -182,10 +191,14 @@ sgemm_t_8x8_sliced_k_f32x4_bcf_kernel(float *a, float *b, float *c, const int M,
   // __shared__ float s_a[BK][BM + 4];
   // __shared__ float s_b[BK][BN + 4];
 
+  // 从全局内存中读取存到buffer中，最终存到共享内存中。
+  // 由于A需要转置存储，寄存器当一个中间缓存的作用，避免多次访存。gmem->reg->smem
   float r_load_a[TM / 2]; // 4
   float r_load_b[TN / 2]; // 4
+  // 从共享内存中读取存到buffer中，用于后续计算。smem->reg->comp
   float r_comp_a[TM];
   float r_comp_b[TN];
+  // 每个线程的累加结果
   float r_c[TM][TN] = {0.0};
 
   // mapping tid to s_a[BK][BM], for each orginal m-th row, load 4 + 4 K-dim
@@ -195,7 +208,7 @@ sgemm_t_8x8_sliced_k_f32x4_bcf_kernel(float *a, float *b, float *c, const int M,
   // (0b00000001 & 0b00000001) << 2 = 4
   // (0b00000010 & 0b00000001) << 2 = 0
   // (0b00000011 & 0b00000001) << 2 = 4
-  int load_a_smem_k = (tid & 1) << 2; // (0,4)
+  int load_a_smem_k = (tid & 1) << 2; // (0,4) 其实没必要位运算，直接load_a_smem_k = tid % 2 * 4;
   // mapping tid to s_b[BK][BN], for each orginal k-th row, load 4 + 4 N-dim
   // row major values from B matrix, and store it in ROW major s_b[BK][BN].
   int load_b_smem_k = tid / 32; // 0~8
@@ -205,6 +218,7 @@ sgemm_t_8x8_sliced_k_f32x4_bcf_kernel(float *a, float *b, float *c, const int M,
   // (0b00000011 & 0b00011111) << 2 = 12
   int load_b_smem_n = (tid & 31) << 2; // (0,4,8,12,...,124)
 
+  // global行号
   int load_a_gmem_m = by * BM + load_a_smem_m;
   int load_b_gmem_n = bx * BN + load_b_smem_n;
 
@@ -212,6 +226,7 @@ sgemm_t_8x8_sliced_k_f32x4_bcf_kernel(float *a, float *b, float *c, const int M,
     return;
 
   for (int bk = 0; bk < (K + BK - 1) / BK; bk++) {
+    // 1. 从全局内存加载到寄存器
     int load_a_gmem_k = bk * BK + load_a_smem_k;
     int load_a_gmem_addr = load_a_gmem_m * K + load_a_gmem_k;
     int load_b_gmem_k = bk * BK + load_b_smem_k;
@@ -224,7 +239,7 @@ sgemm_t_8x8_sliced_k_f32x4_bcf_kernel(float *a, float *b, float *c, const int M,
     // 1 float per bank. smem banks layout for s_a[8][128]:
     // 8*(128/32)=32 bank layers, 4 layers per k-th row.
     // [k=0][m=  [0],   [1],   [2],...,    [31]]
-    // layer_0   [b0],  [b1],  [b2],...,   [b31]
+    // layer_0   [bank0],  [bank1],  [bank2],...,   [bank31]
     // [k=0][m=  [32],  [33],  [34],...,   [63]]
     // layer_1   [b0],  [b1],  [b2],...,   [b31]
     // [k=0][m=  [64],  [65],  [66],...,   [95]]
@@ -257,6 +272,7 @@ sgemm_t_8x8_sliced_k_f32x4_bcf_kernel(float *a, float *b, float *c, const int M,
     // conclusion: we still have bank conflicts for smem_a write access,
     // each 2 consecutive threads within warp access the same bank!
     // thus, we still need 2 memory issues as least per warp.
+    // 2. 从寄存器写入共享内存（转置存储A）
     s_a[load_a_smem_k][load_a_smem_m] = r_load_a[0];     // e.g layer_0  b0
     s_a[load_a_smem_k + 1][load_a_smem_m] = r_load_a[1]; // e.g layer_4  b0
     s_a[load_a_smem_k + 2][load_a_smem_m] = r_load_a[2]; // e.g layer_8  b0
@@ -280,6 +296,7 @@ sgemm_t_8x8_sliced_k_f32x4_bcf_kernel(float *a, float *b, float *c, const int M,
 
     __syncthreads();
 
+    // 3. 从共享内存读取到寄存器，计算
 #pragma unroll
     for (int tk = 0; tk < BK; tk++) {
       // bank conflicts analysis, tx/ty 0~15, 0~7 bank 4*8=32 bytes
@@ -314,12 +331,13 @@ sgemm_t_8x8_sliced_k_f32x4_bcf_kernel(float *a, float *b, float *c, const int M,
       FLOAT4(r_comp_b[4]) = FLOAT4(s_b[tk][tx * TN / 2 + BN / 2]);
       // conclusion: still have some bank conflicts, need 4 memory issues.
 
+      // NOTE: 注意上面还有一层for循环：for (int tk = 0; tk < BK; tk++)，这是矩阵乘法中典型的外积算法（k循环在最外侧）
 #pragma unroll
       for (int tm = 0; tm < TM; tm++) {
 #pragma unroll
         for (int tn = 0; tn < TN; tn++) {
           // r_c[tm][tn] += r_comp_a[tm] * r_comp_b[tn];
-          r_c[tm][tn] = __fmaf_rn(r_comp_a[tm], r_comp_b[tn], r_c[tm][tn]);
+          r_c[tm][tn] = __fmaf_rn(r_comp_a[tm], r_comp_b[tn], r_c[tm][tn]);// FMA指令
         }
       }
     }
@@ -327,21 +345,61 @@ sgemm_t_8x8_sliced_k_f32x4_bcf_kernel(float *a, float *b, float *c, const int M,
     __syncthreads();
   }
 
+  /*
+  下面两个for循环如果合并到一个for循环中，写法如下：
+
+  #pragma unroll
+  for (int i = 0; i < TM; i++) {
+    int store_c_gmem_m;
+    if (i < TM / 2) {
+      // 前4行(i=0~3)在 M 的前半部分
+      store_c_gmem_m = by * BM + ty * TM / 2 + i;
+    } else {
+      // 后4行(i=4~7)在 M 的后半部分，需要加上 BM/2 的偏移
+      store_c_gmem_m = by * BM + BM / 2 + ty * TM / 2 + (i - TM / 2);
+    }
+    int store_c_gmem_n = bx * BN + tx * TN / 2;
+    int store_c_gmem_addr = store_c_gmem_m * N + store_c_gmem_n;
+    FLOAT4(c[store_c_gmem_addr]) = FLOAT4(r_c[i][0]);
+    FLOAT4(c[store_c_gmem_addr + BN / 2]) = FLOAT4(r_c[i][4]);
+  }
+
+  NOTE: 如果使用谓词（三元运算符）代替分支，可能能消除warp divergence:
+  #pragma unroll
+  for (int i = 0; i < TM; i++) {
+    // 前4行(i=0~3)在 M 的前半部分，后4行(i=4~7)在 M 的后半部分
+    // i=0~3: m_offset = 0
+    // i=4~7: m_offset = BM/2 - TM/2 = 64 - 4 = 60
+    int m_offset = (i >= TM / 2) ? (BM / 2 - TM / 2) : 0;
+    int store_c_gmem_m = by * BM + ty * TM / 2 + i + m_offset;
+    int store_c_gmem_n = bx * BN + tx * TN / 2;
+    int store_c_gmem_addr = store_c_gmem_m * N + store_c_gmem_n;
+    FLOAT4(c[store_c_gmem_addr]) = FLOAT4(r_c[i][0]);
+    FLOAT4(c[store_c_gmem_addr + BN / 2]) = FLOAT4(r_c[i][4]);
+  }
+
+  为什么不建议合并成一个循环：
+  1. 引入条件分支：if-else 会引入分支判断，可能影响 GPU 的 warp 执行效率
+  2. 循环展开效率：两个独立的小循环(各4次)比一个带条件的大循环(8次)
+     更容易被编译器完美展开，生成更高效的代码
+  3. 代码可读性：分开写更清晰地表达了"前4行写M的前半部分，后4行写M的后半部分"
+  4. 地址计算复杂度：合并后每次迭代都需要判断 i 的范围，增加了指令数
+  */
 #pragma unroll
   for (int i = 0; i < TM / 2; i++) {
     int store_c_gmem_m = by * BM + ty * TM / 2 + i;
     int store_c_gmem_n = bx * BN + tx * TN / 2;
     int store_c_gmem_addr = store_c_gmem_m * N + store_c_gmem_n;
-    FLOAT4(c[store_c_gmem_addr]) = FLOAT4(r_c[i][0]);
-    FLOAT4(c[store_c_gmem_addr + BN / 2]) = FLOAT4(r_c[i][4]);
+    FLOAT4(c[store_c_gmem_addr]) = FLOAT4(r_c[i][0]);//写入c的左上象限
+    FLOAT4(c[store_c_gmem_addr + BN / 2]) = FLOAT4(r_c[i][4]);//写入c的右上象限
   }
 #pragma unroll
   for (int i = 0; i < TM / 2; i++) {
     int store_c_gmem_m = by * BM + BM / 2 + ty * TM / 2 + i;
     int store_c_gmem_n = bx * BN + tx * TN / 2;
     int store_c_gmem_addr = store_c_gmem_m * N + store_c_gmem_n;
-    FLOAT4(c[store_c_gmem_addr]) = FLOAT4(r_c[i + TM / 2][0]);
-    FLOAT4(c[store_c_gmem_addr + BN / 2]) = FLOAT4(r_c[i + TM / 2][4]);
+    FLOAT4(c[store_c_gmem_addr]) = FLOAT4(r_c[i + TM / 2][0]);//写入c的左下象限
+    FLOAT4(c[store_c_gmem_addr + BN / 2]) = FLOAT4(r_c[i + TM / 2][4]);//写入c的右下象限
   }
 }
 
@@ -355,6 +413,7 @@ __global__ void sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf_kernel(
   const int ty = threadIdx.y;
   const int tid = ty * blockDim.x + tx;
 
+  //double buffer
   __shared__ float s_a[2][BK][BM + OFFSET];
   __shared__ float s_b[2][BK][BN + OFFSET];
 
@@ -417,10 +476,12 @@ __global__ void sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf_kernel(
   // bk start from 1，需要注意的是，虽然 bk 从 1 开始，但实际上 bk=1时，使用的是
   // 第0块BK中的数据（已经加载到共享内存s_a[0]和s_b[0]）；bk=2时，实际计算的是第1块
   // BK中的数据。其余以此类推，这个循环结束后，剩下最后一块BK大小的数据需要计算。
+  // NOTE: 主循环。注意主循环中是先使用LDG指令load buffer1，再计算buffer0，这样能最大程度掩盖LDG超长的全局内存访问延迟
   for (int bk = 1; bk < (K + BK - 1) / BK; bk++) {
     int smem_sel = (bk - 1) & 1;
     int smem_sel_next = bk & 1;
 
+    // Step 1: 从全局内存加载第bk块到【寄存器】（不是直接到smem）
     int load_a_gmem_k = bk * BK + load_a_smem_k;
     int load_a_gmem_addr = load_a_gmem_m * K + load_a_gmem_k;
     int load_b_gmem_k = bk * BK + load_b_smem_k;
@@ -428,6 +489,7 @@ __global__ void sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf_kernel(
     FLOAT4(r_load_a[0]) = FLOAT4(a[load_a_gmem_addr]);
     FLOAT4(r_load_b[0]) = FLOAT4(b[load_b_gmem_addr]);
 
+    // Step 2: 用 buffer[smem_sel] 计算第(bk-1)块
 #pragma unroll
     for (int tk = 0; tk < BK; tk++) {
       FLOAT4(r_comp_a[0]) = FLOAT4(s_a[smem_sel][tk][ty * TM / 2]);
@@ -450,6 +512,7 @@ __global__ void sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf_kernel(
     // 使用的是s_a[0]和s_b[0]，因此，和s_a[1]和s_b[1]的加载是没有依赖关系的。
     // 从global内存到s_a[1]和s_b[1]和HFMA计算可以并行。s_a[1]和s_b[1]用于
     // 加载下一块BK需要的数据到共享内存。
+    // Step 3: 将寄存器中的数据写入 buffer[smem_sel_next]
     s_a[smem_sel_next][load_a_smem_k + 0][load_a_smem_m] = r_load_a[0];
     s_a[smem_sel_next][load_a_smem_k + 1][load_a_smem_m] = r_load_a[1];
     s_a[smem_sel_next][load_a_smem_k + 2][load_a_smem_m] = r_load_a[2];
@@ -457,10 +520,10 @@ __global__ void sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf_kernel(
     FLOAT4(s_b[smem_sel_next][load_b_smem_k][load_b_smem_n]) =
         FLOAT4(r_load_b[0]);
 
-    __syncthreads();
+    __syncthreads();  // 只需要一次sync！
   }
 
-// 计算剩下最后一块BK
+// 计算剩下最后一块BK（这里硬编码为在buffer1中可能是因为K是BK的整数倍？）
 #pragma unroll
   for (int tk = 0; tk < BK; tk++) {
     FLOAT4(r_comp_a[0]) = FLOAT4(s_a[1][tk][ty * TM / 2]);
@@ -699,6 +762,7 @@ void sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf_offset(torch::Tensor a,
                         reinterpret_cast<float *>(c.data_ptr()), M, N, K);
 }
 
+// 前向声明。函数可以不用extern，但是变量必须用extern声明。然后在python文件中使用load函数一并编译
 // from sgemm_async.cu
 void sgemm_t_8x4_sliced_k16_f32x4_bcf_dbuf(torch::Tensor a, torch::Tensor b,
                                            torch::Tensor c);

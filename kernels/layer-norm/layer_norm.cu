@@ -54,6 +54,7 @@ __device__ float block_reduce_sum_f32(float val) {
 template <const int NUM_THREADS = 256>
 __global__ void layer_norm_f32_kernel(float *x, float *y, float g, float b,
                                       int N, int K) {
+  // 一个Block处理一行
   int tid = threadIdx.x; // 0..K-1
   int bid = blockIdx.x;  // 0..N-1
   int idx = bid * blockDim.x + threadIdx.x;
@@ -86,7 +87,7 @@ __global__ void layer_norm_f32x4_kernel(float *x, float *y, float g, float b,
                                         int N, int K) {
   int tid = threadIdx.x; // 0..K-1
   int bid = blockIdx.x;  // 0..N-1
-  int idx = (bid * blockDim.x + threadIdx.x) * 4;
+  int idx = (bid * blockDim.x + threadIdx.x) * 4;//线程处理的数据块的起始位置
   const float epsilon = 1e-5f;
 
   __shared__ float s_mean;     // shared within block

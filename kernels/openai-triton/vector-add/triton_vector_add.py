@@ -24,7 +24,9 @@ import torch
 import triton
 import triton.language as tl
 
-DEVICE = torch.device("cuda:0")
+# DEVICE = triton.runtime.driver.active.get_active_torch_device()
+DEVICE = torch.device("cuda:1")
+torch.cuda.set_device(DEVICE)  # 设置当前 CUDA 设备，让 Triton 使用正确的 GPU
 
 @triton.jit
 def add_kernel(
@@ -37,6 +39,7 @@ def add_kernel(
 ):
     # There are multiple 'programs' processing different data. We identify which program
     # we are here:
+    # tl.program_id() 相当于 CUDA 中的 blockIdx
     pid = tl.program_id(axis=0)  # We use a 1D launch grid so axis is 0.
     # This program will process inputs that are offset from the initial data.
     # For instance, if you had a vector of length 256 and block_size of 64, the programs
@@ -126,7 +129,7 @@ print(
 def benchmark(size, provider):
     x = torch.rand(size, device=DEVICE, dtype=torch.float32)
     y = torch.rand(size, device=DEVICE, dtype=torch.float32)
-    quantiles = [0.5, 0.2, 0.8]
+    quantiles = [0.5, 0.2, 0.8] # 分位数
     if provider == "torch":
         ms, min_ms, max_ms = triton.testing.do_bench(
             lambda: x + y, quantiles=quantiles
@@ -135,7 +138,7 @@ def benchmark(size, provider):
         ms, min_ms, max_ms = triton.testing.do_bench(
             lambda: add(x, y), quantiles=quantiles
         )
-    gbps = lambda ms: 3 * x.numel() * x.element_size() * 1e-9 / (ms * 1e-3)
+    gbps = lambda ms: 3 * x.numel() * x.element_size() * 1e-9 / (ms * 1e-3)  # numel：number of elements
     return gbps(ms), gbps(max_ms), gbps(min_ms)
 
 

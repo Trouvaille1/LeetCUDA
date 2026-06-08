@@ -20,10 +20,13 @@
 // FP32
 // DS required for Online Softmax
 struct __align__(8) MD {
-  float m;
-  float d;
+    float m;  // Max: 该线程负责的数据块的最大值
+    float d;  // Denominator: 该数据块的指数和 sum(exp(x_j - m))
 };
+
 // Warp Reduce for Online Softmax
+// 这段代码实现了 Warp 内的 Online Softmax 规约操作，将 warp 内所有线程的部分统计信息合并成全局统计信息。
+// 在一个warp内的32个线程中，以kWarpSize为一组，分组得到各自的reduce结果
 template <const int kWarpSize = WARP_SIZE>
 __device__ __forceinline__ MD warp_reduce_md_op(MD value) {
   unsigned int mask = 0xffffffff;
@@ -34,11 +37,12 @@ __device__ __forceinline__ MD warp_reduce_md_op(MD value) {
     other.d = __shfl_xor_sync(mask, value.d, stride);
 
     bool value_bigger = (value.m > other.m);
-    MD bigger_m = value_bigger ? value : other;
-    MD smaller_m = value_bigger ? other : value;
+    MD bigger_m = value_bigger ? value : other;// m_j
+    MD smaller_m = value_bigger ? other : value;//m_(j-1)
 
-    value.d = bigger_m.d + smaller_m.d * __expf(smaller_m.m - bigger_m.m);
-    value.m = bigger_m.m;
+    //规约两个线程所代表的数据块
+    value.d = bigger_m.d + smaller_m.d * __expf(smaller_m.m - bigger_m.m);//d_j = d_(j-1) * exp(m_(j-1) - m_j) + exp(x_j - m_j)
+    value.m = bigger_m.m;//m_j=max(m_j, m_(j-1))
   }
   return value;
 }
@@ -66,6 +70,7 @@ __device__ __forceinline__ float warp_reduce_max_f32(float val) {
 // grid 1D block 1D, grid(N/256), block(256)
 template <const int NUM_THREADS = 256>
 __device__ float block_reduce_sum_f32(float val) {
+  // block目标：将一个 block 内所有线程的 val 值求和,并让所有线程都得到最终的和。
   // always <= 32 warps per block (limited by 1024 threads per block)
   constexpr int NUM_WARPS = (NUM_THREADS + WARP_SIZE - 1) / WARP_SIZE;
   int warp = threadIdx.x / WARP_SIZE;
@@ -77,7 +82,7 @@ __device__ float block_reduce_sum_f32(float val) {
     shared[warp] = value;
   __syncthreads();
   value = (lane < NUM_WARPS) ? shared[lane] : 0.0f;
-  value = warp_reduce_sum_f32<NUM_WARPS>(value);
+  value = warp_reduce_sum_f32<NUM_WARPS>(value);// 以NUM_WARPS为一组在warp内规约
   // WRAN: need to broadcast value to all threads within warp
   value = __shfl_sync(0xffffffff, value, 0, 32);
   return value;
@@ -326,6 +331,7 @@ __global__ void safe_softmax_f16x8_pack_f32_per_token_kernel(half *x, half *y,
   // TODO: support non 8-multiple K here
 }
 
+// x y的形状是[S, H]。这个kernel每个block处理一个token(一行)
 template <const int NUM_THREADS = 256>
 __global__ void online_safe_softmax_f32_per_token_kernel(const float *x,
                                                          float *y, int N) {
@@ -338,7 +344,7 @@ __global__ void online_safe_softmax_f32_per_token_kernel(const float *x,
   int lane_id = local_tid % WARP_SIZE;
   MD val;
   val.m = global_tid < N ? x[global_tid] : -FLT_MAX;
-  val.d = global_tid < N ? 1.0f : 0.0f;
+  val.d = global_tid < N ? 1.0f : 0.0f;// 这里1是因为e(m_(j-1) - m_j) = 1
 
   __shared__ MD shared[WARP_NUM];
   MD res = warp_reduce_md_op<WARP_SIZE>(val);
@@ -347,7 +353,7 @@ __global__ void online_safe_softmax_f32_per_token_kernel(const float *x,
     shared[warp_id] = res;
   __syncthreads();
 
-  if (local_tid < WARP_SIZE) {
+  if (local_tid < WARP_SIZE) { //只有第一个warp参与最终规约
     MD block_res =
         local_tid < WARP_NUM ? shared[local_tid] : MD{-FLT_MAX, 0.0f};
     block_res = warp_reduce_md_op<WARP_NUM>(block_res);

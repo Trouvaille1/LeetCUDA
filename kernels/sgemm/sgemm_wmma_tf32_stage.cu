@@ -45,6 +45,9 @@ using namespace nvcuda;
 HOST_DEVICE_INLINE
 int div_ceil(int a, int b) { return (a % b != 0) ? (a / b + 1) : (a / b); }
 
+// 将FP32类型转换为TF32类型
+// NOTE: TF32 在存储上仍然是 32 位 float
+// 这里按理来说不需要手动转换，因为Tensor Core内部的自动截断是隐式的。但注释后结果与不注释不一样，猜测是kernel输入不一致的问题。这个可以后面等有经验了再思考
 __global__ void f32x4_tf32x4_kernel(float *x, float *y, int N) {
   int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   if (idx < N) {
@@ -68,6 +71,9 @@ __global__ void f32x4_tf32x4_kernel(float *x, float *y, int N) {
 // https://zhuanlan.zhihu.com/p/555339335
 // 3. __launch_bounds__: avoid error 'too many resources required for launch'
 // reference: https://blog.csdn.net/feng__shuai/article/details/124395023
+
+//无swizzle时：block=256, grid(div_ceil(N, BN), div_ceil(M, BM));BM = BN = 128
+//有swizzle时：block=256, grid((div_ceil(N, BN) + N_SWIZZLE - 1) / N_SWIZZLE, div_ceil(M, BM), N_SWIZZLE);BM = BN = 128.grid.z 用于 block swizzle，改善 L2 cache 局部性。
 template <const int WMMA_M = 16, const int WMMA_N = 16, const int WMMA_K = 8,
           const int WMMA_TILE_M = 4, const int WMMA_TILE_N = 2,
           const int WARP_TILE_M = 2, const int WARP_TILE_N = 4,
@@ -76,6 +82,8 @@ template <const int WMMA_M = 16, const int WMMA_N = 16, const int WMMA_K = 8,
 __global__ void
 sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
                                                  int M, int N, int K) {
+  // NOTE: WMMA_M:mma指令在M方向上的长度；WMMA_TILE_M：block在M方向上有多少个warp；WARP_TILE_M：warp在M方向上有多少个mma指令
+  // NOTE: 个人认为作者这里的命名反了，换个顺序可能好理解点。WMMA_M:mma指令在M方向上的长度；WMMA_TILE_M：warp在M方向上有多少个mma指令；WARP_TILE_M：block在M方向上有多少个warp
   // 256 threads(8 warps) per block.
   // const int bx = blockIdx.x;
   // BLOCK_SWIZZLE 0/1 控制是否使用 block swizzle
@@ -88,7 +96,7 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
   __shared__ float s_a[K_STAGE][BM][BK + A_PAD], s_b[K_STAGE][BK][BN + B_PAD];
 
   // 要保证相同的warp下thread执行相同的指令
-  const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+  const int tid = threadIdx.y * blockDim.x + threadIdx.x; //兼容一维/二维block的写法
   const int warp_id = tid / WARP_SIZE; // 0~7 warp_id within block
   const int warp_m = warp_id / 2;      // 0,1,2,3
   const int warp_n = warp_id % 2;      // 0,1
@@ -108,6 +116,8 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
   int load_gmem_a_m = by * BM + load_smem_a_m; // global row of a and c
   int load_gmem_b_n = bx * BN + load_smem_b_n; // global col of b and c
 
+  //每个 warp 有 2×4 = 8 个 WMMA fragment
+  // NOTE: 一个warp执行8个mma指令！一个warp在M方向上有2个mma指令，在N方向上有4个mma指令。
   wmma::fragment<wmma::accumulator, WMMA_M, WMMA_N, WMMA_K, float>
       C_frag[WARP_TILE_M][WARP_TILE_N];
 
@@ -119,6 +129,10 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
     }
   }
 
+  //流水线预加载
+  // K_STAGE=2 (双缓冲): 预加载 1 个 tile
+  // K_STAGE=3 (三缓冲): 预加载 2 个 tile
+  // K_STAGE=4 (四缓冲): 预加载 3 个 tile
 #pragma unroll
   for (int k = 0; k < (K_STAGE - 1); ++k) {         // 0, 1
     int load_gmem_a_k = k * WMMA_K + load_smem_a_k; // global col of a
@@ -126,6 +140,7 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
     int load_gmem_b_k = k * WMMA_K + load_smem_b_k; // global row of b
     int load_gmem_b_addr = load_gmem_b_k * N + load_gmem_b_n;
 
+    // 将 shared memory 地址转换为 PTX 可用的格式
     uint32_t load_smem_a_ptr =
         __cvta_generic_to_shared(&s_a[k][load_smem_a_m][load_smem_a_k]);
     CP_ASYNC_CG(load_smem_a_ptr, &A[load_gmem_a_addr], 16);
@@ -140,6 +155,7 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
   CP_ASYNC_WAIT_GROUP(K_STAGE - 2); // s2->0, s3->1, s4->2
   __syncthreads();
 
+  //流水线主循环次数:NUM_K_TILES=div_ceil(K, WMMA_K)=div_ceil(K, 8)
 #pragma unroll
   for (int k = (K_STAGE - 1); k < NUM_K_TILES; k++) {
     // s2/4 can use bitwise ops but s3 can not, so, we use mod
@@ -154,6 +170,7 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
     int load_gmem_b_k = k * WMMA_K + load_smem_b_k; // global row of b
     int load_gmem_b_addr = load_gmem_b_k * N + load_gmem_b_n;
 
+    // 在计算之前，先load下一阶段的数据
     // load stage 2, k start from 2
     uint32_t load_smem_a_ptr = __cvta_generic_to_shared(
         &s_a[smem_sel_next][load_smem_a_m][load_smem_a_k]);
@@ -173,7 +190,7 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
 
 // compute stage 0
 #pragma unroll
-    for (int i = 0; i < WARP_TILE_M; ++i) {
+    for (int i = 0; i < WARP_TILE_M; ++i) { //WARP_TILE_M=2
       // load 2 tiles -> reg, smem a -> frags a, warp_m 0~3
       const int warp_smem_a_m = warp_m * (WMMA_M * WARP_TILE_M) + i * WMMA_M;
       wmma::load_matrix_sync(A_frag[i], &s_a[smem_sel][warp_smem_a_m][0],
@@ -181,7 +198,7 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
     }
 
 #pragma unroll
-    for (int j = 0; j < WARP_TILE_N; ++j) {
+    for (int j = 0; j < WARP_TILE_N; ++j) { //WARP_TILE_N=4
       // load 4 tiles -> reg, smem b -> frags b, warp_n 0~2
       const int warp_smem_b_n = warp_n * (WMMA_N * WARP_TILE_N) + j * WMMA_N;
       wmma::load_matrix_sync(B_frag[j], &s_b[smem_sel][0][warp_smem_b_n],
@@ -222,7 +239,7 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
         // load 2 tiles -> reg, smem a -> frags a, warp_m 0~3
         const int warp_smem_a_m = warp_m * (WMMA_M * WARP_TILE_M) + i * WMMA_M;
         wmma::load_matrix_sync(A_frag[i], &s_a[stage_sel][warp_smem_a_m][0],
-                               BK + A_PAD);
+                               BK + A_PAD);//每次加载一个16*8的子矩阵
       }
 
 #pragma unroll
@@ -244,6 +261,7 @@ sgemm_wmma_m16n16k8_mma4x2_warp2x4_stages_kernel(float *A, float *B, float *C,
   }
 
 // finally, store back to C matrix.
+// 以fragment为单位存储（一个wmma指令的大小）
 #pragma unroll
   for (int i = 0; i < WARP_TILE_M; ++i) {
 #pragma unroll

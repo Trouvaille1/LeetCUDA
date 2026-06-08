@@ -16,8 +16,14 @@ inline __device__ void from_float(__nv_bfloat16 &d, float s) {
   d = __float2bfloat16(s);
 }
 
+// NOTE: 作者对于这个kernel有知乎讲解：https://zhuanlan.zhihu.com/p/1892966682634473987
+// NOTE: https://zhuanlan.zhihu.com/p/1904937907703243110
 // Implements section 2.2 of https://www.arxiv.org/pdf/2501.01005
 // can be used to combine partial attention results (in the split-KV case)
+
+// dim3 block(NUM_THREADS); NUM_THREADS=128
+// dim3 grid((total_threads + NUM_THREADS - 1) / NUM_THREADS);
+// NOTE: 因为merge_attn_states的逻辑本来就很简单，因此，可以很快就搓一个对应的CUDA实现，这类型kernel最主要的优化就是合并访存
 template <typename scalar_t, const uint NUM_THREADS>
 __global__ void
 merge_attn_states_kernel(scalar_t *output, float *output_lse,
@@ -25,51 +31,53 @@ merge_attn_states_kernel(scalar_t *output, float *output_lse,
                          const scalar_t *suffix_output, const float *suffix_lse,
                          const uint num_tokens, const uint num_heads,
                          const uint head_size) {
-  using pack_128b_t = uint4;
-  const uint pack_size = 16 / sizeof(scalar_t);
-  const uint threads_per_head = head_size / pack_size;
+    /*
+    对于全局内存的访问，kernel中都强制使用128b的颗粒度进行访问，这里的pack_128b_t用啥类型其实都无所谓，uint4还是float4，
+    因为最终都会被转换成相同的ld/st.global.v4.b32的PTX指令，
+    明白这点，你就不会纠结怎么才能做好向量化了。
+    而且，由于寄存器也是可以寻地的，因此，数据被pack加载进来后，再将指针cast成原来的scalar_t对应的类型即可。
+    */
+    using pack_128b_t = uint4;
+    const uint pack_size = 16 / sizeof(scalar_t);//16是128bit
+    const uint threads_per_head = head_size / pack_size;
 
-  const uint global_idx = blockIdx.x * NUM_THREADS + threadIdx.x;
-  const uint token_head_threads = num_tokens * num_heads * threads_per_head;
+    const uint global_idx = blockIdx.x * NUM_THREADS + threadIdx.x;
+    const uint token_head_threads = num_tokens * num_heads * threads_per_head;  // 总共需要的线程数是多少
 
-  if (global_idx >= token_head_threads)
-    return;
+    if (global_idx >= token_head_threads) return;
 
-  // global_idx -> token_idx + head_idx + pack_idx
-  const uint token_head_idx = global_idx / threads_per_head;
-  const uint pack_idx = global_idx % threads_per_head;
+    // global_idx -> token_idx + head_idx + pack_idx
+    const uint token_head_idx = global_idx / threads_per_head;
+    const uint pack_idx = global_idx % threads_per_head;
 
-  const uint token_idx = token_head_idx / num_heads;
-  const uint head_idx = token_head_idx % num_heads;
+    const uint token_idx = token_head_idx / num_heads;
+    const uint head_idx = token_head_idx % num_heads;
 
-  const uint pack_offset = pack_idx * pack_size; // (0~15)*8, etc.
-  const uint head_offset =
-      token_idx * num_heads * head_size + head_idx * head_size;
-  const scalar_t *prefix_head_ptr = prefix_output + head_offset;
-  const scalar_t *suffix_head_ptr = suffix_output + head_offset;
-  scalar_t *output_head_ptr = output + head_offset;
+    const uint pack_offset = pack_idx * pack_size;  // (0~15)*8, etc.
+    const uint head_offset = token_idx * num_heads * head_size + head_idx * head_size;
+    const scalar_t* prefix_head_ptr = prefix_output + head_offset;
+    const scalar_t* suffix_head_ptr = suffix_output + head_offset;
+    scalar_t* output_head_ptr = output + head_offset;
 
-  float p_lse = prefix_lse[head_idx * num_tokens + token_idx];
-  float s_lse = suffix_lse[head_idx * num_tokens + token_idx];
-  p_lse = std::isinf(p_lse) ? -std::numeric_limits<float>::infinity() : p_lse;
-  s_lse = std::isinf(s_lse) ? -std::numeric_limits<float>::infinity() : s_lse;
+    float p_lse = prefix_lse[head_idx * num_tokens + token_idx];
+    float s_lse = suffix_lse[head_idx * num_tokens + token_idx];
+    p_lse = std::isinf(p_lse) ? -std::numeric_limits<float>::infinity() : p_lse;
+    s_lse = std::isinf(s_lse) ? -std::numeric_limits<float>::infinity() : s_lse;
 
-  const float max_lse = fmaxf(p_lse, s_lse);
-  p_lse = p_lse - max_lse;
-  s_lse = s_lse - max_lse;
-  const float p_se = expf(p_lse);
-  const float s_se = expf(s_lse);
-  const float out_se = p_se + s_se;
-  const float p_scale = p_se / out_se;
-  const float s_scale = s_se / out_se;
+    const float max_lse = fmaxf(p_lse, s_lse);
+    p_lse = p_lse - max_lse;
+    s_lse = s_lse - max_lse;
+    const float p_se = expf(p_lse);
+    const float s_se = expf(s_lse);
+    const float out_se = p_se + s_se;
+    const float p_scale = p_se / out_se;
+    const float s_scale = s_se / out_se;
 
-  if (pack_offset < head_size) {
-    // Pack 128b load
-    pack_128b_t p_out_pack = reinterpret_cast<const pack_128b_t *>(
-        prefix_head_ptr)[pack_offset / pack_size];
-    pack_128b_t s_out_pack = reinterpret_cast<const pack_128b_t *>(
-        suffix_head_ptr)[pack_offset / pack_size];
-    pack_128b_t o_out_pack;
+    if (pack_offset < head_size) {
+        // Pack 128b load
+        pack_128b_t p_out_pack = reinterpret_cast<const pack_128b_t*>(prefix_head_ptr)[pack_offset / pack_size];
+        pack_128b_t s_out_pack = reinterpret_cast<const pack_128b_t*>(suffix_head_ptr)[pack_offset / pack_size];
+        pack_128b_t o_out_pack;
 
 #pragma unroll
     for (uint i = 0; i < pack_size; ++i) {

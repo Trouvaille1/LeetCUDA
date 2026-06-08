@@ -14,6 +14,7 @@
 #define BFLOAT2(value) (reinterpret_cast<__nv_bfloat162 *>(&(value))[0])
 #define LDST128BITS(value) (reinterpret_cast<float4 *>(&(value))[0])
 
+// NOTE: relu=max(0,x)，不涉及任何浮点运算，所以在ncu的roofline模型中看不到对应的红点
 // FP32
 // Relu x: N, y: N y=max(0,x)
 // grid(N/256), block(K=256)
