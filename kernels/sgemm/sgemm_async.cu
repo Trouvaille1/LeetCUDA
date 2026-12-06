@@ -268,6 +268,7 @@ __global__ void sgemm_t_8x4_sliced_k16_f32x4_bcf_dbuf_async_kernel(
     }
 }
 
+// NOTE: 代表kernel：bank conflict free + double buffer 在A100（80GB PCIe）上性能：17.80TFLOPS
 template <const int BM = 128,
     const int BN = 128,
     const int BK = 16,
@@ -391,6 +392,10 @@ __global__ void sgemm_t_8x8_sliced_k16_f32x4_bcf_dbuf_kernel(
     }
 }
 
+// NOTE: 面试需要！！！！！！！！！！！！！！！！！！！！！！！！！！！！！
+// NOTE: 已经达到CUBLAS-CC性能的 96%~98%
+// NOTE: 代表kernel：bank conflict free + double buffer + ampere async 在A100（80GB PCIe）上性能：18.37TFLOPS
+// NOTE: 另外，写了一个不分开四象限的kernel：sgemm_t_8x8_k16_async_contiguous_8x8_kernel（在leetgpu文件夹下），性能：18.360 TFLOPS。虽然leetCUDA作者说，分开四象限写kernel有助于bank conflict，但是hanggu实测下来性能没有什么区别
 template <const int BM = 128,
     const int BN = 128,
     const int BK = 16,
@@ -427,9 +432,10 @@ __global__ void sgemm_t_8x8_sliced_k16_f32x4_bcf_dbuf_async_kernel(
         int load_a_gmem_addr = load_a_gmem_m * K + load_a_gmem_k;
         int load_b_gmem_k = load_b_smem_k;
         int load_b_gmem_addr = load_b_gmem_k * N + load_b_gmem_n;
+        //__cvta_generic_to_shared：将c++ generic 指针转换为cp.async需要的smem地址指针
         uint32_t load_b_smem_ptr = __cvta_generic_to_shared(&s_b[0][load_b_smem_k][load_b_smem_n]);
 // 2 cp.async issue, 16 bytes = 4 float.
-#pragma unroll
+#pragma unroll 
         for (int i = 0; i < 8; i += 4) {
             CP_ASYNC_CA(load_b_smem_ptr + i * 4, &b[load_b_gmem_addr + i], 16);
         }
@@ -465,11 +471,13 @@ __global__ void sgemm_t_8x8_sliced_k16_f32x4_bcf_dbuf_async_kernel(
         }
         CP_ASYNC_COMMIT_GROUP();
 
+// 提前发起ld.global指令，和后面的fma计算延迟重叠
 #pragma unroll
         for (int i = 0; i < 8; i += 4) {
             FLOAT4(r_load_a[i]) = (FLOAT4(a[load_a_gmem_addr + i]));
         }
 
+        // 每个线程处理M方向上的8个数据，N方向上的8个数据，总计64个数据
 #pragma unroll
         for (int tk = 0; tk < BK; tk++) {
             FLOAT4(r_comp_a[0]) = FLOAT4(s_a[smem_sel][tk][ty * TM / 2]);
@@ -497,6 +505,7 @@ __global__ void sgemm_t_8x8_sliced_k16_f32x4_bcf_dbuf_async_kernel(
 
 #pragma unroll
     for (int tk = 0; tk < BK; tk++) {
+        // 同一个 tk 迭代里，所有线程都读同一行 s_a[tk][...]
         FLOAT4(r_comp_a[0]) = FLOAT4(s_a[1][tk][ty * TM / 2]);
         FLOAT4(r_comp_a[4]) = FLOAT4(s_a[1][tk][ty * TM / 2 + BM / 2]);
         FLOAT4(r_comp_b[0]) = FLOAT4(s_b[1][tk][tx * TN / 2]);
@@ -512,7 +521,7 @@ __global__ void sgemm_t_8x8_sliced_k16_f32x4_bcf_dbuf_async_kernel(
     }
 
 #pragma unroll
-    for (int i = 0; i < TM / 2; i++) {
+    for (int i = 0; i < TM / 2; i++) { 
         int store_c_gmem_m = by * BM + ty * TM / 2 + i;
         int store_c_gmem_n = bx * BN + tx * TN / 2;
         int store_c_gmem_addr = store_c_gmem_m * N + store_c_gmem_n;

@@ -20,8 +20,10 @@
 // element per threads, all row major
 // dim3 block(BN, BM);
 // dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+// NOTE: 内积
 __global__ void sgemm_naive_f32_kernel(float *a, float *b, float *c, int M,
                                        int N, int K) {
+  //每个线程处理c的一个元素c[m,n]
   int n = blockIdx.x * blockDim.x + threadIdx.x;
   int m = blockIdx.y * blockDim.y + threadIdx.y;
 
@@ -40,6 +42,7 @@ __global__ void sgemm_naive_f32_kernel(float *a, float *b, float *c, int M,
 // Block Tile (BM, BN) + K Tile (BK=32)
 // grid((N + BN - 1) / BN, (M + BM - 1) / BM), block(BN, BM)
 // a: MxK, b: KxN, c: MxN, compute: c = a * b, all row major
+// NOTE: 内积。每个线程处理一个元素+Block分块+K分块
 template <const int BM = 32, const int BN = 32, const int BK = 32>
 __global__ void sgemm_sliced_k_f32_kernel(float *a, float *b, float *c, int M,
                                           int N, int K) {
@@ -90,7 +93,10 @@ __global__ void sgemm_sliced_k_f32_kernel(float *a, float *b, float *c, int M,
   c[store_gmem_c_addr] = sum;
 }
 
-// SGEMM: Block Tile + Thread Tile + K Tile + Vec4, with smem
+// SGEMM: Block Tile + Thread Tile + K Tile + Vec4, with smem 
+// NOTE: BM、BK、BN表示block分块,TM、TN 表示thread分块.
+// 每个线程处理结果中的8*8个元素+Block分块+Thread分块+K分块+vec4读写（即一次性读写4个float）
+// NOTE: 外积。指定BM BN=128*128，然后指定每个线程处理8*8的数据，所以一个block有16*16=256个线程
 // BK:TILE_K=8 BM=BN=128
 // TM=TN=8 增加计算密度 BM/TM=16 BN/TN=16
 // dim3 blockDim(BN/TN, BM/TM);
@@ -146,7 +152,7 @@ __global__ void sgemm_t_8x8_sliced_k_f32x4_kernel(float *a, float *b, float *c,
     // (2)将原本每个线程负责计算的TM * TN的矩阵C，划分为下个kernel中这样的两块TM/2 * TN的矩阵 C ，由于TM/2=4，一条LDS.128指令即可完成A的一块的load操作，两个load可同时进行。
 #pragma unroll
     for (int k = 0; k < BK; k++) {
-// 3. 每个线程负责计算BM*BN(12x128)中的TM*TN(8x8)个元素
+// 3. 每个线程负责计算BM*BN(128x128)中的TM*TN(8x8)个元素
 #pragma unroll
       for (int m = 0; m < TM; m++) {
 #pragma unroll
@@ -154,6 +160,7 @@ __global__ void sgemm_t_8x8_sliced_k_f32x4_kernel(float *a, float *b, float *c,
           // k from 0~7，0 ~ BK, ty and tx range from 0 to 15, 16x8=128
           int comp_smem_a_m = ty * TM + m; // 128*8 128/TM(8)=16 M方向 16线程
           int comp_smem_b_n = tx * TN + n; // 8*128 128/TN(8)=16 N方向 16线程
+          // 这里comp_smem_a_m去取s_a的一个列向量，一定会导致bank conflicts。后面的bcf版本就是为了解决这个问题，把s_a转置存储，避免bank conflicts。
           r_c[m][n] += s_a[comp_smem_a_m][k] * s_b[k][comp_smem_b_n];// 多个线程同时读取smem是安全的
         }
       }
@@ -175,6 +182,7 @@ __global__ void sgemm_t_8x8_sliced_k_f32x4_kernel(float *a, float *b, float *c,
 
 //  dim3 block(BN / TN, BM / TM);
 // dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+// NOTE: 外积
 template <const int BM = 128, const int BN = 128, const int BK = 8,
           const int TM = 8, const int TN = 8, const int OFFSET = 0>
 __global__ void
@@ -403,6 +411,7 @@ sgemm_t_8x8_sliced_k_f32x4_bcf_kernel(float *a, float *b, float *c, const int M,
   }
 }
 
+// NOTE: 外积，每个线程的目标是计算r_c。double buffer的对象是smem A/B tile的读取和计算。计算结果都累加到r_c中
 template <const int BM = 128, const int BN = 128, const int BK = 8,
           const int TM = 8, const int TN = 8, const int OFFSET = 0>
 __global__ void sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf_kernel(
@@ -476,12 +485,12 @@ __global__ void sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf_kernel(
   // bk start from 1，需要注意的是，虽然 bk 从 1 开始，但实际上 bk=1时，使用的是
   // 第0块BK中的数据（已经加载到共享内存s_a[0]和s_b[0]）；bk=2时，实际计算的是第1块
   // BK中的数据。其余以此类推，这个循环结束后，剩下最后一块BK大小的数据需要计算。
-  // NOTE: 主循环。注意主循环中是先使用LDG指令load buffer1，再计算buffer0，这样能最大程度掩盖LDG超长的全局内存访问延迟
+  // NOTE: 主循环。注意主循环中是先使用LDG指令load buffer1，再计算buffer0，这样能最大程度掩盖LDG超长的全局内存访问延迟（但实测下来没啥用）
   for (int bk = 1; bk < (K + BK - 1) / BK; bk++) {
     int smem_sel = (bk - 1) & 1;
     int smem_sel_next = bk & 1;
 
-    // Step 1: 从全局内存加载第bk块到【寄存器】（不是直接到smem）
+    // Step 1: 从全局内存加载第bk块到【寄存器】（不是直接到smem） 这里是先提交异步LDG指令
     int load_a_gmem_k = bk * BK + load_a_smem_k;
     int load_a_gmem_addr = load_a_gmem_m * K + load_a_gmem_k;
     int load_b_gmem_k = bk * BK + load_b_smem_k;

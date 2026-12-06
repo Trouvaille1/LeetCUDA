@@ -802,6 +802,7 @@ __global__ void block_all_reduce_sum_i8x16_pack_i32_kernel(int8_t *a,
     break;                                                                     \
   }
 
+// wrapper函数模板，将pytorch tensor转换为普通指针类型，并调用对应的kernel
 #define TORCH_BINDING_REDUCE(packed_type, acc_type, th_type, element_type,     \
                              n_elements, out_type)                             \
   torch::Tensor block_all_reduce_sum_##packed_type##_##acc_type(               \
@@ -875,6 +876,7 @@ TORCH_BINDING_REDUCE(fp8_e5m2x16_pack, f16, torch::kFloat8_e5m2,
 TORCH_BINDING_REDUCE(i8, i32, torch::kInt8, int8_t, 1, int32_t)
 TORCH_BINDING_REDUCE(i8x16_pack, i32, torch::kInt8, int8_t, 16, int32_t)
 
+// 把c++ wrapper函数注册到pytorch中
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   TORCH_BINDING_COMMON_EXTENSION(block_all_reduce_sum_f32_f32)
   TORCH_BINDING_COMMON_EXTENSION(block_all_reduce_sum_f32x4_f32)

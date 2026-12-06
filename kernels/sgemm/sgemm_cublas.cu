@@ -38,7 +38,7 @@ void cublas_sgemm(float *A, float *B, float *C, size_t M, size_t N, size_t K) {
   // NOTE: row major和col major是矩阵的存储格式，可以变化。row major矩阵转置后依然是row major（都是相对于自己来说的，转置前后是两个不同的矩阵）。但是想更改一个矩阵的存储格式，必须转置（都是相对于转置前的矩阵来说的，转置前后是相同的矩阵）
   // NOTE: 矩阵转置有两个用途：1.真正进行矩阵转置，此时逻辑数据发生改变；2.改变矩阵的存储格式，此时逻辑数据不发生改变。
   // NOTE: 可以参考goodnotes中的LeetCUDA笔记
-  // NOTE: 现在，将B看作是某个矩阵的col major存储格式，那么这个矩阵就是Bᵀ
+  // NOTE: 现在，将B看作是某个矩阵的col major存储格式，那么这个矩阵就是Bᵀ 
   CHECK_CUBLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, N, M, K, &alpha,
                             B, CUDA_R_32F, N, A, CUDA_R_32F, K, &beta, C,
                             CUDA_R_32F, N, CUBLAS_COMPUTE_32F,
